@@ -234,17 +234,20 @@ fn constraint_name(violation: &ConstraintViolation, table: &str) -> Option<Strin
                 violation.column_names.join("_")
             ))
         }
-        ConstraintKind::ForeignKey => Some(format!(
-            "{}_{}_fkey",
-            table,
-            violation.column_names.join("_")
-        )),
+        ConstraintKind::ForeignKey => {
+            Some(foreign_key_constraint_name(table, &violation.column_names))
+        }
         ConstraintKind::Check => Some(format!("{table}_check")),
         ConstraintKind::NotNull
         | ConstraintKind::Trigger
         | ConstraintKind::Datatype
         | ConstraintKind::Other => None,
     }
+}
+
+/// The name PostgreSQL gives an unnamed foreign key of `table` on `columns`.
+pub(crate) fn foreign_key_constraint_name(table: &str, columns: &[String]) -> String {
+    format!("{}_{}_fkey", table, columns.join("_"))
 }
 
 fn constraint_message(violation: &ConstraintViolation, report: &ErrorReport) -> String {

@@ -11,7 +11,7 @@ pub(crate) use sqlite_schema_rows::{
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
     CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
-    ForeignKeyColumnCountCheck, TableText,
+    ForeignKeyColumnCountCheck, TableRemoval, TableText,
 };
 use std::collections::BTreeSet;
 
@@ -2234,17 +2234,18 @@ pub fn translate_drop_table(
         );
     };
     validate_drop_table(&resolver.catalog, namespace, name, connection)?;
+    let normalized_name = normalize_ident(name);
     let mut dependents = crate::translate::view::dependents_blocking_drop(
         resolver,
         connection,
         namespace,
-        &normalize_ident(name),
+        &normalized_name,
     );
     let owned_sequences = if table.btree().is_some() && namespace.database_id == MAIN_DB_ID {
         resolver.catalog.dialect.owned_sequences(
             resolver.schema(),
             namespace.id,
-            &normalize_ident(name),
+            &normalized_name,
             None,
         )
     } else {
@@ -2255,9 +2256,24 @@ pub fn translate_drop_table(
         connection,
         namespace,
         &owned_sequences,
-        DroppedWithSequences::Table(&normalize_ident(name)),
+        DroppedWithSequences::Table(&normalized_name),
     )? {
         dependents.push(usage);
+    }
+    match resolver.with_schema(database_id, |schema| {
+        connection.dialect().checks().check_table_removal(
+            TableRemoval::DropTable,
+            connection,
+            schema,
+            namespace.id,
+            &normalized_name,
+        )
+    }) {
+        Ok(()) => {}
+        Err(LimboError::DependentObjects(refusal)) if !dependents.is_empty() => {
+            dependents.extend(refusal.dependents);
+        }
+        Err(err) => return Err(err),
     }
     if !dependents.is_empty() {
         return Err(LimboError::dependent_objects(
@@ -2268,7 +2284,7 @@ pub fn translate_drop_table(
                         connection,
                         schema,
                         namespace.id,
-                        &normalize_ident(name),
+                        &normalized_name,
                     )
                 })
             ),
@@ -2294,7 +2310,6 @@ pub fn translate_drop_table(
     // bytecode.
     let scratch_reg = program.alloc_register();
     let table_name_and_root_page_register = program.alloc_register();
-    let normalized_name = normalize_ident(name);
     let indices: Vec<_> = resolver.with_schema(database_id, |s| {
         s.get_indices(namespace.id, tbl_name.name.as_str())
             .chain(s.get_unowned_backing_btrees(namespace.id, tbl_name.name.as_str()))
