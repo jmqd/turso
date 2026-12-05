@@ -2686,6 +2686,29 @@ fn drop_schema_commands(
         ));
     }
 
+    let namespace = conn.qualifier(&name);
+    if let Some(namespace) = &namespace {
+        let tables: Vec<Relation> = objects
+            .iter()
+            .filter_map(|object| match object {
+                SchemaObject::Table(table) => Some((namespace.target.id, table.clone())),
+                SchemaObject::View(_) | SchemaObject::Sequence(_) => None,
+            })
+            .collect();
+        if let Some((table, referenced)) = foreign_key_from_outside(&conn.current_schema(), &tables)
+        {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "DROP SCHEMA \"{name}\" CASCADE is not supported when a foreign key of a \
+                     table in another schema references a table of the schema: table {table} \
+                     references {name}.{referenced}"
+                ),
+                None,
+            ));
+        }
+    }
+
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
         .into_iter()
@@ -2707,7 +2730,7 @@ fn drop_schema_commands(
                 schema: name.clone(),
             },
         }));
-    if let Some(namespace) = conn.qualifier(&name) {
+    if let Some(namespace) = namespace {
         let delete_comment = crate::descriptions::delete_schema_comment_statements(
             &conn.current_schema(),
             namespace.target.id,
@@ -2832,6 +2855,9 @@ fn namespace_with_relation(
 /// `dropped` that a foreign key of the first one references. PostgreSQL
 /// drops such a foreign key with CASCADE, which is not supported.
 fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(String, String)> {
+    if dropped.is_empty() {
+        return None;
+    }
     let is_dropped = |namespace: NamespaceId, name: &str| {
         dropped
             .iter()
@@ -2842,12 +2868,11 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
             .tables(namespace)
             .filter(|table| !is_dropped(namespace, table.name()))
             .find_map(|table| {
-                let foreign_key = table
-                    .btree()?
+                let btree = table.btree()?;
+                let foreign_key = btree
                     .foreign_keys
                     .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
-                    .clone();
+                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?;
                 Some((
                     table.legacy_name(),
                     foreign_key.parent_table.to_ascii_lowercase(),
