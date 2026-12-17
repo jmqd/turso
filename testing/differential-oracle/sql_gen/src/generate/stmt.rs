@@ -524,9 +524,9 @@ pub(super) fn with_rowid_value(
     lit: Literal,
 ) -> Literal {
     let gap = KnownGap::MvccAssignsOtherRowids;
-    let is_rowid = column.primary_key
-        && column.data_type == DataType::Integer
-        && table.primary_key_columns().len() == 1;
+    let is_rowid = table
+        .rowid_alias()
+        .is_some_and(|rowid| rowid.name == column.name);
     if !matches!(lit, Literal::Null) || !is_rowid || !policy.avoids(gap) {
         return lit;
     }
@@ -973,6 +973,9 @@ pub(super) fn without_conflict_gap(
         ConflictClause::Replace if sqlite_may_keep_orphan(schema, table) => {
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
         }
+        ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
+            KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+        }
         ConflictClause::Ignore if table.strict && write == Write::Insert => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
         }
@@ -1010,6 +1013,48 @@ pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
         .iter()
         .any(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull);
     references_changed || (sets_null && changed.iter().any(|t| schema.has_trigger(t)))
+}
+
+/// Whether a REPLACE write to `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// write is an UPDATE of a table that can show the gap, or a table whose
+/// rows the write can change has a trigger and some table can show the gap.
+/// An UPDATE in the body of a trigger uses the conflict clause of the outer
+/// statement, and the schema does not record which tables a trigger writes.
+fn replace_may_fail_on_later_unique_index(schema: &Schema, table: &Table, write: Write) -> bool {
+    (write == Write::Update && later_unique_index_may_fail(schema, table))
+        || (tables_changed_by_write(schema, table)
+            .iter()
+            .any(|t| schema.has_trigger(t))
+            && schema
+                .tables
+                .iter()
+                .any(|t| later_unique_index_may_fail(schema, t)))
+}
+
+/// Whether UPDATE OR REPLACE of `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// table has two or more UNIQUE indexes, and a foreign key whose ON UPDATE
+/// action is not NO ACTION references it. An INTEGER PRIMARY KEY is the
+/// rowid, not an index, so it does not count.
+fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
+    let referenced_with_update_action = schema
+        .tables
+        .iter()
+        .flat_map(|child| &child.foreign_keys)
+        .any(|fk| {
+            fk.on_update != FkAction::NoAction
+                && schema
+                    .parent_of(fk)
+                    .is_some_and(|parent| same_table(parent, table))
+        });
+    let rowid = table.rowid_alias();
+    let unique_indexes = schema
+        .candidate_keys(table)
+        .iter()
+        .filter(|key| !matches!((key.as_slice(), rowid), ([name], Some(r)) if *name == r.name))
+        .count();
+    referenced_with_update_action && unique_indexes >= 2
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and
@@ -2083,13 +2128,20 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         )
     })?;
 
+    let policy = generator.policy();
     match weights[idx].0 {
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
-            Stmt::Insert(stmt) => Ok(TriggerStmt::Insert(stmt)),
+            Stmt::Insert(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Insert(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Update => match generate_update(generator, ctx)? {
-            Stmt::Update(stmt) => Ok(TriggerStmt::Update(stmt)),
+            Stmt::Update(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Update(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Delete => match generate_delete(generator, ctx)? {
@@ -2101,6 +2153,25 @@ fn generate_trigger_body_stmt<C: Capabilities>(
             _ => unreachable!(),
         },
     }
+}
+
+/// `conflict`, or no conflict clause in place of OR REPLACE while the policy
+/// avoids [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`].
+/// A trigger body runs after later statements change the schema, for
+/// example a new foreign key with an ON UPDATE action or a new UNIQUE
+/// index, so the check of [`without_conflict_gap`] when the generator
+/// writes the body is not enough.
+pub(super) fn without_replace_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    conflict: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    if matches!(conflict, Some(ConflictClause::Replace)) && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    conflict
 }
 
 /// Generate a DROP TRIGGER statement.
