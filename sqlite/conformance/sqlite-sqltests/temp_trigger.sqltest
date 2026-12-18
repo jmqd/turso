@@ -112,6 +112,27 @@ expect {
     0
 }
 
+# A rolled back DROP TABLE keeps the temp trigger: it still fires, and a
+# later DROP TABLE removes it.
+test temp-trigger-kept-after-rolled-back-drop-table {
+    CREATE TABLE t7r (id INTEGER PRIMARY KEY);
+    CREATE TABLE t7r_log (id INTEGER);
+    CREATE TEMP TRIGGER tr_t7r AFTER INSERT ON t7r BEGIN
+        INSERT INTO t7r_log VALUES (NEW.id);
+    END;
+    BEGIN;
+    DROP TABLE t7r;
+    ROLLBACK;
+    INSERT INTO t7r VALUES (1);
+    SELECT id FROM t7r_log;
+    DROP TABLE t7r;
+    SELECT count(*) FROM temp.sqlite_schema WHERE type='trigger' AND name='tr_t7r';
+}
+expect {
+    1
+    0
+}
+
 # CREATE TEMP TRIGGER IF NOT EXISTS
 test temp-trigger-if-not-exists {
     CREATE TABLE t8 (x INTEGER);
